@@ -1122,6 +1122,35 @@ slot_index_for_offset(size_t offset, uint64_t reciprocal)
 #define MARK_IN_BITMAP(bits, p)      _MARK_IN_BITMAP(bits, GET_HEAP_PAGE(p), p)
 #define CLEAR_IN_BITMAP(bits, p)     _CLEAR_IN_BITMAP(bits, GET_HEAP_PAGE(p), p)
 
+/* One object's location in its page's bitmaps, resolved once.
+ *
+ * Every bitmap access through MARKED_IN_BITMAP()/MARK_IN_BITMAP() re-derives
+ * GET_HEAP_PAGE(obj) and then reads page->start and page->slot_size_reciprocal
+ * to recompute the slot index.  On the marking path that happens six or more
+ * times per object, over three separate cache lines (the page body header, the
+ * heap_page struct, the bitmap word), and none of it can be CSEd across the
+ * marking store.  Resolve it once and pass it down. */
+struct gc_slot {
+    struct heap_page *page;
+    size_t bitmap_index;
+    bits_t bitmap_bit;
+};
+
+static inline struct gc_slot
+gc_slot_of(VALUE obj)
+{
+    struct heap_page *page = GET_HEAP_PAGE(obj);
+    size_t slot_idx = SLOT_INDEX(page, obj);
+    return (struct gc_slot){
+        .page = page,
+        .bitmap_index = slot_idx / BITS_BITLENGTH,
+        .bitmap_bit = (bits_t)1 << (slot_idx & (BITS_BITLENGTH - 1)),
+    };
+}
+
+#define SLOT_MARKED_IN_BITMAP(bits, s)  ((bits)[(s)->bitmap_index] & (s)->bitmap_bit)
+#define SLOT_MARK_IN_BITMAP(bits, s)    ((bits)[(s)->bitmap_index] |= (s)->bitmap_bit)
+
 #define GET_HEAP_MARK_BITS(x)           (&GET_HEAP_PAGE(x)->mark_bits[0])
 #define GET_HEAP_PINNED_BITS(x)         (&GET_HEAP_PAGE(x)->pinned_bits[0])
 #define GET_HEAP_UNCOLLECTIBLE_BITS(x)  (&GET_HEAP_PAGE(x)->uncollectible_bits[0])
@@ -1855,6 +1884,19 @@ RVALUE_PAGE_OLD_UNCOLLECTIBLE_SET(rb_objspace_t *objspace, struct heap_page *pag
      * slots from the driver, and counting them there would skew the other objspaces'
      * old_objects and with it their major GC frequency. */
     page->objspace->rgengc.old_objects++;
+
+#if RGENGC_PROFILE >= 2
+    objspace->profile.total_promoted_count++;
+    objspace->profile.promoted_types[BUILTIN_TYPE(obj)]++;
+#endif
+}
+
+/* RVALUE_PAGE_OLD_UNCOLLECTIBLE_SET for a caller that already resolved the slot. */
+static inline void
+RVALUE_SLOT_OLD_UNCOLLECTIBLE_SET(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj)
+{
+    SLOT_MARK_IN_BITMAP(s->page->uncollectible_bits, s);
+    s->page->objspace->rgengc.old_objects++;
 
 #if RGENGC_PROFILE >= 2
     objspace->profile.total_promoted_count++;
@@ -5638,16 +5680,16 @@ init_mark_stack(mark_stack_t *stack)
 
 /* Marking */
 
-ALWAYS_INLINE(static int gc_mark_set(rb_objspace_t *objspace, VALUE obj));
+ALWAYS_INLINE(static int gc_mark_set_slot(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj));
 ALWAYS_INLINE(static void gc_mark_check_t_none(rb_objspace_t *objspace, VALUE obj));
-ALWAYS_INLINE(static void rgengc_check_relation(rb_objspace_t *objspace, VALUE obj));
-ALWAYS_INLINE(static void gc_aging(rb_objspace_t *objspace, VALUE obj));
-ALWAYS_INLINE(static void gc_grey(rb_objspace_t *objspace, VALUE obj));
+ALWAYS_INLINE(static void rgengc_check_relation_slot(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj));
+ALWAYS_INLINE(static void gc_aging_slot(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj));
+ALWAYS_INLINE(static void gc_grey_slot(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj));
 static void
-rgengc_check_relation(rb_objspace_t *objspace, VALUE obj)
+rgengc_check_relation_slot(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj)
 {
     if (objspace->rgengc.parent_object_old_p) {
-        if (RVALUE_WB_UNPROTECTED(objspace, obj) || !RVALUE_OLD_P(objspace, obj)) {
+        if (SLOT_MARKED_IN_BITMAP(s->page->wb_unprotected_bits, s) || !RVALUE_OLD_P(objspace, obj)) {
             rgengc_remember(objspace, objspace->rgengc.parent_object);
             /* It is in the rememberset now, so its remaining children have nothing left
              * to ask for: stop testing them. */
@@ -5657,15 +5699,16 @@ rgengc_check_relation(rb_objspace_t *objspace, VALUE obj)
 }
 
 static inline int
-gc_mark_set(rb_objspace_t *objspace, VALUE obj)
+gc_mark_set_slot(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj)
 {
-    if (RVALUE_MARKED(objspace, obj)) return 0;
-    MARK_IN_BITMAP(GET_HEAP_MARK_BITS(obj), obj);
+    check_rvalue_consistency(objspace, obj);
+    if (SLOT_MARKED_IN_BITMAP(s->page->mark_bits, s)) return 0;
+    SLOT_MARK_IN_BITMAP(s->page->mark_bits, s);
     return 1;
 }
 
 static void
-gc_aging(rb_objspace_t *objspace, VALUE obj)
+gc_aging_slot(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj)
 {
     /* Disable aging if Major GC's are disabled. This will prevent longish lived
      * objects filling up the heap at the expense of marking many more objects.
@@ -5677,12 +5720,12 @@ gc_aging(rb_objspace_t *objspace, VALUE obj)
     if(!gc_config_full_mark_val)
         return;
 
-    struct heap_page *page = GET_HEAP_PAGE(obj);
+    struct heap_page *page = s->page;
 
     GC_ASSERT(RVALUE_MARKING(objspace, obj) == FALSE);
     check_rvalue_consistency(objspace, obj);
 
-    if (!RVALUE_PAGE_WB_UNPROTECTED(page, obj)) {
+    if (!SLOT_MARKED_IN_BITMAP(page->wb_unprotected_bits, s)) {
         if (!RVALUE_OLD_P(objspace, obj)) {
             int t = BUILTIN_TYPE(obj);
             if (t == T_CLASS || t == T_MODULE || t == T_ICLASS) {
@@ -5697,7 +5740,7 @@ gc_aging(rb_objspace_t *objspace, VALUE obj)
         }
         else if (is_full_marking(objspace)) {
             GC_ASSERT(RVALUE_PAGE_UNCOLLECTIBLE(page, obj) == FALSE);
-            RVALUE_PAGE_OLD_UNCOLLECTIBLE_SET(objspace, page, obj);
+            RVALUE_SLOT_OLD_UNCOLLECTIBLE_SET(objspace, s, obj);
         }
     }
     check_rvalue_consistency(objspace, obj);
@@ -5706,7 +5749,7 @@ gc_aging(rb_objspace_t *objspace, VALUE obj)
 }
 
 static void
-gc_grey(rb_objspace_t *objspace, VALUE obj)
+gc_grey_slot(rb_objspace_t *objspace, const struct gc_slot *s, VALUE obj)
 {
 #if RGENGC_CHECK_MODE
     if (RVALUE_MARKED(objspace, obj) == FALSE) rb_bug("gc_grey: %s is not marked.", rb_obj_info(obj));
@@ -5714,7 +5757,7 @@ gc_grey(rb_objspace_t *objspace, VALUE obj)
 #endif
 
     if (is_incremental_marking(objspace)) {
-        MARK_IN_BITMAP(GET_HEAP_MARKING_BITS(obj), obj);
+        SLOT_MARK_IN_BITMAP(s->page->marking_bits, s);
     }
 
     if (RB_FL_TEST_RAW(obj, RUBY_FL_WEAK_REFERENCE)) {
@@ -5722,6 +5765,35 @@ gc_grey(rb_objspace_t *objspace, VALUE obj)
     }
 
     push_mark_stack(&objspace->mark_stack, obj);
+}
+
+/* Cold callers that do not already have the slot resolved. */
+static void
+rgengc_check_relation(rb_objspace_t *objspace, VALUE obj)
+{
+    const struct gc_slot s = gc_slot_of(obj);
+    rgengc_check_relation_slot(objspace, &s, obj);
+}
+
+static int
+gc_mark_set(rb_objspace_t *objspace, VALUE obj)
+{
+    const struct gc_slot s = gc_slot_of(obj);
+    return gc_mark_set_slot(objspace, &s, obj);
+}
+
+static void
+gc_aging(rb_objspace_t *objspace, VALUE obj)
+{
+    const struct gc_slot s = gc_slot_of(obj);
+    gc_aging_slot(objspace, &s, obj);
+}
+
+static void
+gc_grey(rb_objspace_t *objspace, VALUE obj)
+{
+    const struct gc_slot s = gc_slot_of(obj);
+    gc_grey_slot(objspace, &s, obj);
 }
 
 static inline void
@@ -5766,8 +5838,10 @@ gc_mark(rb_objspace_t *objspace, VALUE obj)
         }
     }
 
-    rgengc_check_relation(objspace, obj);
-    if (!gc_mark_set(objspace, obj)) return; /* already marked */
+    const struct gc_slot slot = gc_slot_of(obj);
+
+    rgengc_check_relation_slot(objspace, &slot, obj);
+    if (!gc_mark_set_slot(objspace, &slot, obj)) return; /* already marked */
 
     if (0) { // for debug GC marking miss
         RUBY_DEBUG_LOG("%p (%s) parent:%p (%s)",
@@ -5777,8 +5851,8 @@ gc_mark(rb_objspace_t *objspace, VALUE obj)
 
     gc_mark_check_t_none(objspace, obj);
 
-    gc_aging(objspace, obj);
-    gc_grey(objspace, obj);
+    gc_aging_slot(objspace, &slot, obj);
+    gc_grey_slot(objspace, &slot, obj);
 }
 
 static inline void
