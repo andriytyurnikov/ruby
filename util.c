@@ -294,13 +294,34 @@ static void mmrot3_(register char *a, register char *b, register char *c, mmargd
 /* kawamura@tokuyama.ac.jp                           */
 /*****************************************************/
 
-typedef struct { char *LL, *RR; } stack_node; /* Stack structure for L,l,R,r */
-#define PUSH(ll,rr) do { top->LL = (ll); top->RR = (rr); ++top; } while (0)  /* Push L,l,R,r */
-#define POP(ll,rr)  do { --top; (ll) = top->LL; (rr) = top->RR; } while (0)      /* Pop L,l,R,r */
+typedef struct { char *LL, *RR; int lim; } stack_node; /* Stack structure for L,l,R,r,limit */
+#define PUSH(ll,rr) do { top->LL = (ll); top->RR = (rr); top->lim = limit; ++top; } while (0)  /* Push L,l,R,r,limit */
+#define POP(ll,rr)  do { --top; (ll) = top->LL; (rr) = top->RR; limit = top->lim; } while (0)      /* Pop L,l,R,r,limit */
 
 #define med3(a,b,c) ((*cmp)((a),(b),d)<0 ?                                   \
                        ((*cmp)((b),(c),d)<0 ? (b) : ((*cmp)((a),(c),d)<0 ? (c) : (a))) : \
                        ((*cmp)((b),(c),d)>0 ? (b) : ((*cmp)((a),(c),d)<0 ? (a) : (c))))
+
+/* Sorts nel elements in O(nel log nel) comparisons whatever their order is. */
+static void
+mmheapsort_(char *base, size_t nel, cmpfunc_t *cmp, void *d, mmargdecl)
+{
+  size_t start = nel / 2, end = nel, root, child;
+
+  for (;;) {
+    if (start > 0) start--;              /* build the heap */
+    else {                               /* move the maximum to the end */
+      if (--end == 0) return;
+      mmswap(base, base + size*end);
+    }
+    for (root = start; (child = root*2 + 1) < end; root = child) {
+      if (child + 1 < end && (*cmp)(base + size*child, base + size*(child+1), d) < 0) child++;
+      if ((*cmp)(base + size*root, base + size*child, d) >= 0) break;
+      mmswap(base + size*root, base + size*child);
+    }
+  }
+}
+#define mmheapsort(base,nel) mmheapsort_((base),(nel),cmp,d,mmarg)
 
 void
 ruby_qsort(void* base, const size_t nel, const size_t size, cmpfunc_t *cmp, void *d)
@@ -314,9 +335,11 @@ ruby_qsort(void* base, const size_t nel, const size_t size, cmpfunc_t *cmp, void
   stack_node stack[size_bits];          /* enough for size_t size */
   stack_node *top = stack;
   int mmkind;
+  int limit = 0;                        /* how many more times to split current region */
   size_t high, low, n;
 
   if (nel <= 1) return;        /* need not to sort */
+  for (n = nel; n > 1; n >>= 1) limit += 2;
   mmprepare(base, size);
   goto start;
 
@@ -328,6 +351,11 @@ ruby_qsort(void* base, const size_t nel, const size_t size, cmpfunc_t *cmp, void
     start:
     if (L + size == R) {       /* 2 elements */
       if ((*cmp)(L,R,d) > 0) mmswap(L,R);
+      goto nxt;
+    }
+
+    if (limit-- == 0) {        /* too many bad medians, avoid O(n^2) */
+      mmheapsort(L, (R - L) / size + 1);
       goto nxt;
     }
 

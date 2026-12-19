@@ -2161,6 +2161,30 @@ class TestArray < Test::Unit::TestCase
     TEST
   end
 
+  def test_sort_killer_adversary
+    # M. D. McIlroy, "A Killer Adversary for Quicksort" (1999)
+    size = undecided = 5_000
+    value = Array.new(size, undecided)
+    decided = -1
+    candidate = 0
+    (0...size).to_a.sort do |x, y|
+      if value[x] == undecided && value[y] == undecided
+        value[x == candidate ? x : y] = (decided += 1)
+      end
+      if value[x] == undecided
+        candidate = x
+      elsif value[y] == undecided
+        candidate = y
+      end
+      value[x] <=> value[y]
+    end
+
+    comparisons = 0
+    sorted = value.sort {|a, b| comparisons += 1; a <=> b}
+    assert_equal(value.tally.sort_by(&:first).flat_map {|v, n| [v] * n}, sorted)
+    assert_operator(comparisons, :<, size * 100)
+  end
+
   def test_sort_uncomparable
     assert_raise(ArgumentError) {[1, Float::NAN].sort}
     assert_raise(ArgumentError) {[1.0, Float::NAN].sort}
